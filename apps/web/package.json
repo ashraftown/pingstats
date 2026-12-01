@@ -12,9 +12,9 @@
     "deploy": "astro build && wrangler deploy"
   },
   "dependencies": {
-    "astro": "^7.2.0"
+    "astro": "^7.4.13"
   },
   "devDependencies": {
-    "wrangler": "^4.123.0"
+    "wrangler": "^4.170.0"
   }
 }
