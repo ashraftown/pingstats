@@ -12,5 +12,8 @@
   },
   "devDependencies": {
     "sharp": "^0.35.5"
+  },
+  "overrides": {
+    "vite": "^8.4.0"
   }
 }
