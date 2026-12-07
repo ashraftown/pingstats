@@ -39,14 +39,17 @@ class PingManager: NSObject, ObservableObject {
     /// Re-resolves a host name while probes succeed. A CDN answer from boot can
     /// point at a slow edge for the whole session otherwise.
     private var addressRefreshTimer: Timer?
+    /// Resolves a host name to an address. Tests replace it so lookups are
+    /// controllable and do not depend on DNS.
+    var resolveAddress: (String) -> String? = { PingManager.lookupIPv4or6($0) }
+    /// Seconds between address refreshes while monitoring a host name. Tests
+    /// shorten it to reach the refresh without waiting a minute.
+    var addressRefreshSeconds: TimeInterval = 60
 
     /// Delay between DNS retries after a failed resolve.
     private static let resolveRetrySeconds: TimeInterval = 3
     /// Failed probes before the address is resolved again.
     private static let failuresBeforeResolve = 3
-    /// Seconds between address refreshes while monitoring a host name. One
-    /// cheap lookup per minute, and the timer fires on wake when overdue.
-    private static let addressRefreshSeconds: TimeInterval = 60
 
     private static let hostKey = "PingStats.host"
     private static let intervalKey = "PingStats.intervalSeconds"
@@ -196,7 +199,7 @@ class PingManager: NSObject, ObservableObject {
 
         let lookup = { [weak self] in
             guard let self = self else { return }
-            let address = Self.lookupIPv4or6(target)
+            let address = self.resolveAddress(target)
 
             DispatchQueue.main.async {
                 guard self.generation == gen else { return }
@@ -243,7 +246,7 @@ class PingManager: NSObject, ObservableObject {
         addressRefreshTimer = nil
         guard !Self.isIPAddress(target) else { return }
 
-        let timer = Timer(timeInterval: Self.addressRefreshSeconds, repeats: false) { [weak self] _ in
+        let timer = Timer(timeInterval: addressRefreshSeconds, repeats: false) { [weak self] _ in
             guard let self else { return }
             guard self.isRunning, self.host == target, self.generation == gen else { return }
             self.refreshAddress(for: target, generation: gen)
@@ -261,7 +264,7 @@ class PingManager: NSObject, ObservableObject {
 
         resolveQueue.async { [weak self] in
             guard let self = self else { return }
-            let address = Self.lookupIPv4or6(target)
+            let address = self.resolveAddress(target)
 
             DispatchQueue.main.async {
                 guard self.generation == gen, self.isRunning, self.host == target else { return }
