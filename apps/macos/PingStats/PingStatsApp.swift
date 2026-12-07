@@ -469,6 +469,13 @@ struct ContentView: View {
     hostField.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
+  /// Marketing version from the app bundle, so users can tell which release
+  /// they run without an About window.
+  private var appVersion: String {
+    let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+    return "v\(short ?? "?")"
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       headerRow
@@ -506,6 +513,9 @@ struct ContentView: View {
         Text("PingStats")
           .font(.system(size: 14, weight: .medium))
           .foregroundStyle(Color.primary)
+        Text(appVersion)
+          .font(.system(size: 10, design: .monospaced))
+          .foregroundStyle(Color.secondary)
       }
       Spacer()
       Button {

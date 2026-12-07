@@ -101,4 +101,108 @@ public class PingManagerTests
     {
         Assert.Equal(tier, LatencyScale.FromMilliseconds(ms));
     }
+
+    [Fact]
+    public void Refreshes_the_resolved_address_while_monitoring()
+    {
+        using var mgr = new PingManager();
+        var lookups = 0;
+        mgr.ResolveAddress = (_, done) =>
+        {
+            var lookup = Interlocked.Increment(ref lookups);
+            done(lookup == 1 ? "127.0.0.1" : "::1");
+        };
+        mgr.AddressRefreshInterval = TimeSpan.FromMilliseconds(100);
+        mgr.StartPinging("refresh.test");
+
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (mgr.ResolvedIP != "::1" && DateTime.UtcNow < deadline)
+            Thread.Sleep(20);
+
+        Assert.Equal("::1", mgr.ResolvedIP);
+        Assert.True(mgr.IsRunning);
+        mgr.StopPinging();
+    }
+
+    [Fact]
+    public void Failed_refresh_keeps_the_address_and_samples()
+    {
+        using var mgr = new PingManager();
+        var lookups = 0;
+        mgr.ResolveAddress = (_, done) =>
+        {
+            var lookup = Interlocked.Increment(ref lookups);
+            done(lookup == 1 ? "127.0.0.1" : null);
+        };
+        mgr.AddressRefreshInterval = TimeSpan.FromMilliseconds(100);
+        mgr.StartPinging("refresh.test");
+
+        var sampleDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (mgr.PingResultsSnapshot().Length == 0 && DateTime.UtcNow < sampleDeadline)
+            Thread.Sleep(20);
+        var samples = mgr.PingResultsSnapshot().Length;
+        Assert.True(samples > 0);
+
+        Thread.Sleep(300);
+
+        Assert.Equal("127.0.0.1", mgr.ResolvedIP);
+        Assert.True(mgr.PingResultsSnapshot().Length >= samples);
+        mgr.StopPinging();
+    }
+
+    [Fact]
+    public void Discards_a_lookup_from_a_stopped_session()
+    {
+        using var mgr = new PingManager();
+        using var oldLookupStarted = new ManualResetEventSlim();
+        using var releaseOldLookup = new ManualResetEventSlim();
+        using var newLookupStarted = new ManualResetEventSlim();
+        using var releaseNewLookup = new ManualResetEventSlim();
+        var lookups = 0;
+        mgr.ResolveAddress = (_, done) =>
+        {
+            Task.Run(() =>
+            {
+                switch (Interlocked.Increment(ref lookups))
+                {
+                    case 1:
+                        done("127.0.0.1");
+                        break;
+                    case 2:
+                        oldLookupStarted.Set();
+                        releaseOldLookup.Wait(TimeSpan.FromSeconds(5));
+                        done("::1");
+                        break;
+                    case 3:
+                        newLookupStarted.Set();
+                        releaseNewLookup.Wait(TimeSpan.FromSeconds(5));
+                        done("127.0.0.1");
+                        break;
+                    default:
+                        done("127.0.0.1");
+                        break;
+                }
+            });
+        };
+        mgr.AddressRefreshInterval = TimeSpan.FromMilliseconds(50);
+        mgr.StartPinging("refresh.test");
+
+        Assert.True(oldLookupStarted.Wait(TimeSpan.FromSeconds(5)));
+
+        mgr.StopPinging();
+        mgr.StartPinging("refresh.test");
+        releaseOldLookup.Set();
+
+        Assert.True(newLookupStarted.Wait(TimeSpan.FromSeconds(5)));
+        Thread.Sleep(200);
+        Assert.NotEqual("::1", mgr.ResolvedIP);
+
+        releaseNewLookup.Set();
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (mgr.ResolvedIP != "127.0.0.1" && DateTime.UtcNow < deadline)
+            Thread.Sleep(20);
+
+        Assert.Equal("127.0.0.1", mgr.ResolvedIP);
+        mgr.StopPinging();
+    }
 }
