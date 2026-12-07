@@ -255,6 +255,9 @@
           <Ellipse x:Name="HeaderDot" Width="8" Height="8" Margin="0,0,8,0" VerticalAlignment="Center"/>
           <TextBlock x:Name="TitleText" Text="PingStats" FontSize="14" FontWeight="Medium"
                      VerticalAlignment="Center" MouseDown="OnWindowMouseDown"/>
+          <TextBlock x:Name="VersionText" FontFamily="Consolas" FontSize="10"
+                     Foreground="#8A8D93" Margin="8,0,0,0" VerticalAlignment="Center"
+                     MouseDown="OnWindowMouseDown"/>
         </StackPanel>
         <Button Grid.Column="2"
                 x:Name="PinButton"

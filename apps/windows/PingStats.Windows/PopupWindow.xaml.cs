@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -154,9 +155,18 @@ public partial class PopupWindow : Window
         return Color.FromArgb(alpha, color.R, color.G, color.B);
     }
 
+    /// Marketing version from the assembly, so users can tell which release
+    /// they run without an About window.
+    private static string VersionLabel()
+    {
+        var version = Assembly.GetExecutingAssembly().GetName().Version;
+        return version is null ? "v?" : $"v{version.ToString(3)}";
+    }
+
     public PopupWindow(PingManager pingManager, TrayManager trayManager)
     {
         InitializeComponent();
+        VersionText.Text = VersionLabel();
 
         if (_supportsAcrylicBackdrop)
         {
@@ -273,6 +283,7 @@ public partial class PopupWindow : Window
         PopupBorder.BorderBrush = Brush(_pal.Border);
 
         TitleText.Foreground = Brush(_pal.Text);
+        VersionText.Foreground = Brush(_pal.Muted);
         HostLabel.Foreground = Brush(_pal.PopupLabel);
         IntervalLabel.Foreground = Brush(_pal.PopupLabel);
         StatusLabel.Foreground = Brush(_pal.PopupLabel);

@@ -35,8 +35,23 @@ public class PingManager : IDisposable
     private int _resolveGeneration = -1;
     /// Timer for the next DNS attempt while a target stays unresolved.
     private Timer? _resolveRetryTimer;
+    /// Timer for the next address refresh while a host name is monitored.
+    private Timer? _addressRefreshTimer;
+    /// Failed probes since the last success. A few in a row trigger a lookup.
+    private int _consecutiveFailures;
+    /// Orders lookups so an older answer cannot replace a newer one.
+    private int _lookupSequence;
+    private int _appliedLookup;
     /// Delay between DNS retries while the target stays unresolved.
     private static readonly TimeSpan ResolveRetryInterval = TimeSpan.FromSeconds(3);
+    /// Resolves a host name to an address. Tests replace it so lookups are
+    /// controllable and do not depend on DNS.
+    internal Action<string, Action<string?>> ResolveAddress { get; set; } = ResolveHost;
+    /// Time between address refreshes while monitoring a host name. Tests
+    /// shorten it to reach the refresh without waiting a minute.
+    internal TimeSpan AddressRefreshInterval { get; set; } = TimeSpan.FromSeconds(60);
+    /// Failed probes before the address is resolved again.
+    private const int FailuresBeforeResolve = 3;
 
     private const string DefaultHost = "8.8.8.8";
     private const double DefaultInterval = 1.0;
@@ -192,6 +207,9 @@ public class PingManager : IDisposable
                 gen = ++_generation;
                 _isPingInFlight = false;
                 _probeAddress = "";
+                _consecutiveFailures = 0;
+                _lookupSequence = 0;
+                _appliedLookup = 0;
                 _pingResults.Clear();
                 StatusMessage = "Resolving...";
                 LatestLatency = "--";
@@ -204,6 +222,8 @@ public class PingManager : IDisposable
                 notify = StateChanged;
                 _pingTimer?.Dispose();
                 _pingTimer = null;
+                _addressRefreshTimer?.Dispose();
+                _addressRefreshTimer = null;
                 // A late lookup for the previous session drops itself; free the slot.
                 _resolveGeneration = -1;
             }
@@ -222,6 +242,7 @@ public class PingManager : IDisposable
     /// Brackets are stripped first so IP literals resolve locally.
     private void AttemptResolve(string target, int generation)
     {
+        var lookup = 0;
         lock (_lock)
         {
             if (!IsRunning || Host != target || _generation != generation)
@@ -230,9 +251,10 @@ public class PingManager : IDisposable
             if (_resolveGeneration >= 0)
                 return;
             _resolveGeneration = generation;
+            lookup = BeginLookup();
         }
 
-        ResolveHost(NormalizeProbeAddress(target), resolvedHost =>
+        ResolveAddress(NormalizeProbeAddress(target), resolvedHost =>
         {
             Action? inner = null;
             lock (_lock)
@@ -242,6 +264,9 @@ public class PingManager : IDisposable
                 _resolveGeneration = -1;
 
                 if (!IsRunning || Host != target || _generation != generation)
+                    return;
+                // A newer lookup already applied an answer; keep it.
+                if (!CanApplyLookup(lookup))
                     return;
 
                 _resolveRetryTimer?.Dispose();
@@ -255,13 +280,21 @@ public class PingManager : IDisposable
                 }
                 else
                 {
+                    _appliedLookup = lookup;
                     ResolvedIP = resolvedHost;
                     _probeAddress = resolvedHost;
-                    StatusMessage = "Connecting...";
                     inner = StateChanged;
-                    _isPingInFlight = true;
-                    PerformPing(target, generation, resolvedHost);
-                    ScheduleTimer(target, generation);
+                    // A probe on the old address can still be running when a
+                    // recovery lookup returns. Let it finish; the next tick
+                    // uses the new address.
+                    if (!_isPingInFlight)
+                    {
+                        StatusMessage = "Connecting...";
+                        _isPingInFlight = true;
+                        PerformPing(target, generation, resolvedHost);
+                        ScheduleTimer(target, generation);
+                    }
+                    ScheduleAddressRefresh(target, generation);
                 }
             }
 
@@ -288,6 +321,95 @@ public class PingManager : IDisposable
         };
         _resolveRetryTimer = retry;
         _resolveRetryTimer.Start();
+    }
+
+    /// Resolve the host again on a timer. Probes keep running on the current
+    /// address. A fresh answer replaces it, and a failed lookup changes
+    /// nothing. IP literals need no refresh. Callers hold _lock.
+    private void ScheduleAddressRefresh(string target, int generation)
+    {
+        _addressRefreshTimer?.Dispose();
+        _addressRefreshTimer = null;
+        if (IPAddress.TryParse(NormalizeProbeAddress(target), out _))
+            return;
+
+        var timer = new Timer(AddressRefreshInterval.TotalMilliseconds) { AutoReset = false };
+        timer.Elapsed += (_, _) =>
+        {
+            lock (_lock)
+            {
+                if (!IsRunning || Host != target || _generation != generation)
+                    return;
+                // A recovery lookup already owns the resolver; try again later.
+                if (_resolveGeneration >= 0)
+                {
+                    ScheduleAddressRefresh(target, generation);
+                    return;
+                }
+            }
+            RefreshAddress(target, generation);
+        };
+        _addressRefreshTimer = timer;
+        _addressRefreshTimer.Start();
+    }
+
+    private void RefreshAddress(string target, int generation)
+    {
+        var lookup = 0;
+        lock (_lock)
+        {
+            if (!IsRunning || Host != target || _generation != generation)
+                return;
+            // A recovery lookup owns the resolver; try again later.
+            if (_resolveGeneration >= 0)
+            {
+                ScheduleAddressRefresh(target, generation);
+                return;
+            }
+            lookup = BeginLookup();
+        }
+
+        ResolveAddress(NormalizeProbeAddress(target), resolvedHost =>
+        {
+            Action? notify = null;
+            lock (_lock)
+            {
+                if (!IsRunning || Host != target || _generation != generation)
+                    return;
+
+                if (resolvedHost is not null && CanApplyLookup(lookup))
+                {
+                    _appliedLookup = lookup;
+                    if (resolvedHost != _probeAddress)
+                    {
+                        ResolvedIP = resolvedHost;
+                        _probeAddress = resolvedHost;
+                        notify = StateChanged;
+                    }
+                }
+                ScheduleAddressRefresh(target, generation);
+            }
+
+            notify?.Invoke();
+        });
+    }
+
+    /// Mark a lookup as started and return its order. Callers hold _lock.
+    private int BeginLookup() => ++_lookupSequence;
+
+    /// True when a lookup is newer than the last answer that was applied.
+    /// Callers hold _lock.
+    private bool CanApplyLookup(int lookup) => lookup > _appliedLookup;
+
+    /// Count a failed probe. Callers hold _lock. Returns true when the address
+    /// should be resolved again.
+    private bool NoteProbeFailure()
+    {
+        _consecutiveFailures++;
+        if (_consecutiveFailures < FailuresBeforeResolve)
+            return false;
+        _consecutiveFailures = 0;
+        return true;
     }
 
     public void SetInterval(double seconds)
@@ -369,7 +491,10 @@ public class PingManager : IDisposable
             _pingTimer = null;
             _resolveRetryTimer?.Dispose();
             _resolveRetryTimer = null;
+            _addressRefreshTimer?.Dispose();
+            _addressRefreshTimer = null;
             _resolveGeneration = -1;
+            _consecutiveFailures = 0;
             IsRunning = false;
             _isPingInFlight = false;
             IsConnected = false;
@@ -414,6 +539,7 @@ public class PingManager : IDisposable
     private void PublishProbe(string host, int generation, double? latency, string? error)
     {
         Action? notify = null;
+        var resolveAgain = false;
         lock (_lock)
         {
             if (!IsRunning || Host != host || _generation != generation)
@@ -431,9 +557,11 @@ public class PingManager : IDisposable
                 LatestLatency = "\u2717";
                 LatestLatencyMs = null;
                 AppendSample(null);
+                resolveAgain = NoteProbeFailure();
             }
             else if (latency.HasValue)
             {
+                _consecutiveFailures = 0;
                 LatestLatencyMs = latency.Value;
                 LatestLatency = $"{latency.Value:F2} ms";
                 AppendSample(latency);
@@ -448,6 +576,7 @@ public class PingManager : IDisposable
                 LatestLatency = "\u2717";
                 LatestLatencyMs = null;
                 AppendSample(null);
+                resolveAgain = NoteProbeFailure();
             }
 
             notify = StateChanged;
@@ -455,6 +584,8 @@ public class PingManager : IDisposable
         }
 
         notify?.Invoke();
+        if (resolveAgain)
+            AttemptResolve(host, generation);
     }
 
     private void AppendSample(double? sample)
