@@ -36,11 +36,17 @@ class PingManager: NSObject, ObservableObject {
     /// True while one DNS lookup or retry is queued. A failing link must not
     /// pile up lookups, and a new session starts with a clean slate.
     private var resolvePending = false
+    /// Re-resolves a host name while probes succeed. A CDN answer from boot can
+    /// point at a slow edge for the whole session otherwise.
+    private var addressRefreshTimer: Timer?
 
     /// Delay between DNS retries after a failed resolve.
     private static let resolveRetrySeconds: TimeInterval = 3
     /// Failed probes before the address is resolved again.
     private static let failuresBeforeResolve = 3
+    /// Seconds between address refreshes while monitoring a host name. One
+    /// cheap lookup per minute, and the timer fires on wake when overdue.
+    private static let addressRefreshSeconds: TimeInterval = 60
 
     private static let hostKey = "PingStats.host"
     private static let intervalKey = "PingStats.intervalSeconds"
@@ -148,6 +154,8 @@ class PingManager: NSObject, ObservableObject {
         probeAddress = ""
         consecutiveFailures = 0
         resolvePending = false
+        addressRefreshTimer?.invalidate()
+        addressRefreshTimer = nil
         pingTimer?.invalidate()
         pingTimer = nil
         pingResults.removeAll()
@@ -220,9 +228,50 @@ class PingManager: NSObject, ObservableObject {
     private func accept(address: String, host target: String, generation gen: Int, startProbeOnSuccess: Bool) {
         resolvedIP = address
         probeAddress = address
+        scheduleAddressRefresh(for: target, generation: gen)
         guard startProbeOnSuccess else { return }
         statusMessage = "Connecting..."
         performPing(host: target, generation: gen, probeAddress: address)
+    }
+
+    /// Resolve the host again on a timer. Probes keep running on the current
+    /// address; a fresh answer replaces it, and a failed lookup changes
+    /// nothing. IP literals need no refresh. The timer fires on wake when it is
+    /// overdue, so a changed network corrects itself without a manual restart.
+    private func scheduleAddressRefresh(for target: String, generation gen: Int) {
+        addressRefreshTimer?.invalidate()
+        addressRefreshTimer = nil
+        guard !Self.isIPAddress(target) else { return }
+
+        let timer = Timer(timeInterval: Self.addressRefreshSeconds, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            guard self.isRunning, self.host == target, self.generation == gen else { return }
+            self.refreshAddress(for: target, generation: gen)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        addressRefreshTimer = timer
+    }
+
+    private func refreshAddress(for target: String, generation gen: Int) {
+        // A failing link already owns the resolver; do not stack a lookup on it.
+        guard !resolvePending else {
+            scheduleAddressRefresh(for: target, generation: gen)
+            return
+        }
+
+        resolveQueue.async { [weak self] in
+            guard let self = self else { return }
+            let address = Self.lookupIPv4or6(target)
+
+            DispatchQueue.main.async {
+                guard self.generation == gen, self.isRunning, self.host == target else { return }
+                if let address {
+                    self.resolvedIP = address
+                    self.probeAddress = address
+                }
+                self.scheduleAddressRefresh(for: target, generation: gen)
+            }
+        }
     }
 
     /// Update interval; persists and restarts the timer if currently running.
@@ -299,6 +348,8 @@ class PingManager: NSObject, ObservableObject {
         probeAddress = ""
         consecutiveFailures = 0
         resolvePending = false
+        addressRefreshTimer?.invalidate()
+        addressRefreshTimer = nil
         pingTimer?.invalidate()
         pingTimer = nil
         isRunning = false
